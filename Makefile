@@ -7,7 +7,7 @@ INCFLAGS += -iquote .
 ifeq ($(shell uname),Linux)
   # Linux specific settings
   PLATFORM := ./platform/linux
-  LDFLAGS += -pthread
+  LDFLAGS += -pthread -lrt
   INCFLAGS += -iquote $(PLATFORM)
 endif
 

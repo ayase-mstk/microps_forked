@@ -35,12 +35,15 @@ ip_addr_pton(const char *p, ip_addr_t *n)
         if ((idx == 3 && *ep != '\0') || (idx != 3 && *ep != '.')) {
             return -1;
         }
-        ((uint8_t *)n)[idx] = ret;
+        ((uint8_t *)n)[idx] = ret; // uint32_tを4要素のuint8_t配列として扱い、idx番目のオクテットに値を書き込んでいる。
         sp = ep + 1;
     }
     return 0;
 }
 
+/*
+ * IPアドレスのバイナリを文字列へ変換する関数
+ */
 char *
 ip_addr_ntop(ip_addr_t n, char *p, size_t size)
 {
@@ -51,16 +54,85 @@ ip_addr_ntop(ip_addr_t n, char *p, size_t size)
     return p;
 }
 
+/*
+ * ipパケットの詳細を出力する関数
+ */
 static void
 ip_print(const uint8_t *data, size_t len)
 {
+    struct ip_hdr *hdr;
+    uint8_t v, hl, hlen;
+    uint16_t total, offset;
+    char addr[IP_ADDR_STR_LEN];
+
+    flockfile(stderr);
+    hdr = (struct ip_hdr *)data;
+    v = hdr->vhl >> 4;  // 前半4bit(IPバージョン)
+    hl = hdr->vhl & 0x0f;  // 後半4bit(ヘッダ長)
+    hlen = hl << 2;
+    fprintf(stderr, "       vhl: 0x%02x [v: %u, hl: %u (%u)]\n", hdr->vhl, v, hl, hlen);
+    fprintf(stderr, "       tos: 0x%02x\n", hdr->tos);
+    total = ntoh16(hdr->total);
+    fprintf(stderr, "     total: %u (payload: %u)\n", total, total - hlen);
+    fprintf(stderr, "        id: %u\n", ntoh16(hdr->id));
+    offset = ntoh16(hdr->offset);
+    fprintf(stderr, "    offset: 0x%04x [flags=%x, offset=%u]\n",
+            offset, offset >> 13, offset & IP_HDR_OFFSET_MASK);
+    fprintf(stderr, "       ttl: %u\n", hdr->ttl);
+    fprintf(stderr, "  protocol: %u\n", hdr->protocol);
+    fprintf(stderr, "       sum: 0x%04x\n", ntoh16(hdr->sum));
+    fprintf(stderr, "       src: %s\n", ip_addr_ntop(hdr->src, addr, sizeof(addr)));
+    fprintf(stderr, "       dst: %s\n", ip_addr_ntop(hdr->dst, addr, sizeof(addr)));
+#ifdef HEXDUMP
+    hexdump(stderr, data, len);
+#endif
+    funlockfile(stderr);
 }
 
 static void
 ip_input(const uint8_t *data, size_t len, struct net_device *dev)
 {
+    struct ip_hdr *hdr;
+    uint8_t v;
+    uint16_t hlen, total, offset;
+
     debugf("dev=%s, len=%zu", dev->name, len);
-    debugdump(data, len);
+    if (len < IP_HDR_SIZE_MIN) {
+        errorf("too short");
+        return;
+    }
+    hdr = (struct ip_hdr *)data;
+    v = hdr->vhl >> 4; // hdr->vhlのヘッダー部分を取り出す。
+    if (v != IP_VERSION_IPV4) {
+        errorf("ip version error: v=%u", v);
+        return;
+    }
+    // hdr->vhlのヘッダ長を表す下位4bit飲み取り出して、4倍する。
+    // そもそもヘッダ長は4byte単位で作成される決まり。
+    // ヘッダのサイズを減らすために、実際のヘッダ長/4byteで格納されている。
+    // 4bitで15*4=60（最大ヘッダ長）まで表現できるから十分。
+    hlen = (hdr->vhl & 0x0f) << 2;
+    if (len < hlen) {
+        errorf("header lenght error: len=%zu,< hlen=%u", len, hlen);
+        return;
+    }
+    if (cksum16((uint16_t *)hdr, hlen, 0) != 0) {
+        errorf("checksum error");
+        return;
+    }
+    total = ntoh16(hdr->total);
+    if (len < total) {
+        errorf("total length error: len=%zu < total=%u", len, total);
+        return;
+    }
+    // 本プロジェクトでは、フラグメント機能は無効。
+    // more flagments flagがたっているか、フラグメントオフセットが0出なかったら、フラグメントされていることになるので、エラー
+    offset = ntoh16(hdr->offset);
+    if (offset & IP_HDR_FLAG_MF || offset & IP_HDR_OFFSET_MASK) {
+        errorf("fragments does not support");
+        return;
+    }
+    ip_print(data, total);
 }
 
 int
